@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 实时用量与模型记忆
 // @namespace    https://github.com/i-square/userscripts-hub
-// @version      0.2.1
+// @version      0.2.2
 // @author       https://github.com/i-square
 // @description  在 Gemini 输入框右侧悬浮显示 5h/7d 实时用量圆环，支持多通道自动降级取数、手动刷新与刷新间隔配置
 // @license      MIT
@@ -57,7 +57,7 @@
   let quotaCards = [];
   let panelObserver, observedBox = null;
   let account = prefix(), listeners = [];
-  let activeAbort = null, requesting = false, nextFetch = 0, lastLaunch = 0, failures = 0, generation = 0;
+  let activeAbort = null, requesting = false, manualRefreshing = false, nextFetch = 0, lastLaunch = 0, failures = 0, generation = 0;
   let mountTimer = 0, sendRefreshTimers = [], menuCmdIds = [], lastResetRefetch = 0;
   const usageTokenCacheMap = new Map();
 
@@ -96,9 +96,12 @@
       .quota .quota-card[data-state="pending"] .quota-value {color:inherit;opacity:.55;font-weight:400}
       .quota-sub {display:inline-flex;align-items:center;gap:2px;height:12px;font-size:10px;line-height:12px;opacity:.72}
       .clock-icon {width:10px;height:10px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round}
-      .quota-refresh {padding:0;min-width:24px;width:24px;height:24px;font-size:15px;opacity:.55}
-      .quota-refresh:hover {opacity:1}
-      .quota-refresh.busy {animation:gq2-spin 1.2s linear infinite;pointer-events:none}
+      .quota-refresh {display:inline-flex;align-items:center;justify-content:center;padding:0;margin:0;min-width:26px;width:26px;height:26px;border:0;border-radius:50%;background:transparent;color:inherit;font:inherit;cursor:pointer;opacity:.48;transition:opacity .2s ease,background-color .2s ease,color .2s ease}
+      .quota-refresh:hover {opacity:1;background:color-mix(in srgb,currentColor 8%,transparent);color:#1a73e8}
+      .quota-refresh:focus-visible {outline:2px solid #1a73e8;outline-offset:1px;opacity:1}
+      .quota-refresh svg {width:16px;height:16px;display:block;fill:currentColor;transform-origin:50% 50%}
+      .quota-refresh.busy {opacity:.85;pointer-events:none}
+      .quota-refresh.busy svg {animation:gq2-spin .9s linear infinite;will-change:transform}
       @keyframes gq2-spin {from {transform:rotate(0deg)} to {transform:rotate(360deg)}}
       @media(prefers-color-scheme:dark) {
         :host {color:var(--gem-sys-color--on-surface,#c4c7c5)}
@@ -106,6 +109,7 @@
         .quota .quota-card {--bar-color:#80c58a}
         .quota .quota-card[data-state="warning"] {--bar-color:#f1bd68}
         .quota .quota-card[data-state="critical"] {--bar-color:#f28b82}
+        .quota-refresh:hover {color:#8ab4f8}
       }
       @media(prefers-reduced-motion:reduce) {.ring-fill {transition:none}.quota-refresh.busy {animation:none}}
     `;
@@ -168,9 +172,16 @@
       return { period, name, windowLabel: period === 'current' ? '5h' : '7d', button, value, track: ringBox, fill, subText };
     });
     quotaCards.forEach(card => quotaBox.append(card.button));
-    refreshBtn = makeButton('↻', () => refreshQuota(true), '立即刷新用量');
+    refreshBtn = makeButton('', () => refreshQuota(true, true), '立即刷新用量');
     refreshBtn.className = 'quota-refresh';
     refreshBtn.setAttribute('aria-label', '立即刷新用量');
+    const refreshIcon = document.createElementNS(NS, 'svg');
+    refreshIcon.setAttribute('viewBox', '0 0 24 24');
+    refreshIcon.setAttribute('aria-hidden', 'true');
+    const refreshPath = document.createElementNS(NS, 'path');
+    refreshPath.setAttribute('d', 'M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z');
+    refreshIcon.append(refreshPath);
+    refreshBtn.append(refreshIcon);
     wrap.append(quotaBox, refreshBtn);
     shadow.append(style, wrap);
 
@@ -267,7 +278,7 @@
         : error || (timeout ? '用量未同步，点击在新标签页查看官方用量页' : '正在直接读取官方用量');
     }
     if (refreshBtn) {
-      refreshBtn.classList.toggle('busy', requesting);
+      refreshBtn.classList.toggle('busy', manualRefreshing);
       refreshBtn.title = q?.time
         ? `立即刷新用量（上次同步 ${new Date(q.time).toLocaleTimeString()}）`
         : '立即刷新用量';
@@ -615,20 +626,21 @@
   }
 
   // ==================== 用量调度（4 级自动降级） ====================
-  async function refreshQuota(force = false) {
-    if (!getCfg('visible', true) || document.hidden || requesting || (!force && Date.now() < nextFetch) || Date.now() - lastLaunch < 5000) return;
+  async function refreshQuota(force = false, manual = false) {
+    if (!getCfg('visible', true) || document.hidden || requesting || (!force && Date.now() < nextFetch) || Date.now() - lastLaunch < (manual ? 1500 : 5000)) return;
     const requestAccount = prefix();
     const gen = generation;
     const period = refreshPeriod();
     lastLaunch = Date.now();
     requesting = true;
+    manualRefreshing = manual;
     nextFetch = Date.now() + period;
     renderQuota();
 
     const stillValid = () => generation === gen && prefix() === requestAccount;
     const finish = (value, error) => {
       activeAbort = null;
-      requesting = false;
+      requesting = manualRefreshing = false;
       if (!stillValid()) { nextFetch = 0; renderQuota(); return; }
       if (value) {
         failures = 0;
@@ -658,11 +670,11 @@
     for (const [name, run] of channels) {
       try {
         const val = await run();
-        if (!stillValid()) { requesting = false; activeAbort = null; renderQuota(); return; }
+        if (!stillValid()) { requesting = manualRefreshing = false; activeAbort = null; renderQuota(); return; }
         finish(val, '');
         return;
       } catch (e) {
-        if (!stillValid()) { requesting = false; activeAbort = null; renderQuota(); return; }
+        if (!stillValid()) { requesting = manualRefreshing = false; activeAbort = null; renderQuota(); return; }
         errors.push(`${name}:${e?.message || e}`);
       }
     }
@@ -684,7 +696,7 @@
     lastLaunch = 0;
     nextFetch = 0;
     failures = 0;
-    requesting = false;
+    requesting = manualRefreshing = false;
     observeAccount();
     renderQuota();
     return true;
@@ -720,7 +732,7 @@
       const id = GM_registerMenuCommand(label, () => { fn(); if (canRefreshMenu) registerMenus(); });
       if (id !== undefined && id !== null) menuCmdIds.push(id);
     };
-    add('立即刷新用量', () => { lastLaunch = 0; nextFetch = 0; refreshQuota(true); });
+    add('立即刷新用量', () => { lastLaunch = 0; nextFetch = 0; refreshQuota(true, true); });
     add(`悬浮额度面板：${getCfg('visible', true) ? '显示' : '隐藏'}（点击切换）`, () => {
       setCfg('visible', !getCfg('visible', true));
       positionPanel();
@@ -763,7 +775,7 @@
     generation++;
     activeAbort?.();
     activeAbort = null;
-    requesting = false;
+    requesting = manualRefreshing = false;
     sendRefreshTimers.forEach(clearTimeout);
   });
 
@@ -771,7 +783,7 @@
     if (!e.persisted) return;
     lastLaunch = 0;
     nextFetch = 0;
-    requesting = false;
+    requesting = manualRefreshing = false;
     observeAccount();
     schedule();
     refreshQuota(true);
