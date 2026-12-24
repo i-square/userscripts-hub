@@ -2,7 +2,7 @@
 
 在 Gemini **输入对话框右侧**悬浮显示一枚小巧的 **5h / 7d 圆环额度卡片**（含手动刷新按钮）。不修改 Gemini 原页面的排版和样式，数据只向 Google 官方域名请求，不上传到任何第三方。
 
-**安装（油猴脚本）：** [直接安装（GitHub Raw）](https://raw.githubusercontent.com/i-square/userscripts-hub/main/gemini/usage-display/gemini-usage-display.user.js)
+**安装（油猴脚本）：** [点击安装（Greasy Fork）](https://greasyfork.org/zh-CN/scripts/612741) | [直接安装（GitHub Raw）](https://raw.githubusercontent.com/i-square/userscripts-hub/main/gemini/usage-display/gemini-usage-display.user.js)
 
 > 本脚本基于开源的 Gemini.js（`https://share.ms.tn/raw/Gemini.js`，MIT License）二次修改。自 `v0.2.0` 起移除了模型与思考等级记忆功能，仅保留实时用量显示；`v0.2.3` 起 `@name` 正式更名为 **`Gemini 实时用量圆环`**（早期名称为 `Gemini 实时用量与模型记忆`）。
 >
