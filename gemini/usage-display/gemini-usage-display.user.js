@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Gemini 实时用量与模型记忆
 // @namespace    https://github.com/i-square/userscripts-hub
-// @version      0.1.1
+// @version      0.2.0
 // @author       https://github.com/i-square
-// @description  在 Gemini 网页显示 5h/7d 实时用量进度条，支持模型与思考等级记忆切换、多通道自动降级取数与手动刷新
+// @description  在 Gemini 输入框右侧悬浮显示 5h/7d 实时用量圆环，支持多通道自动降级取数、手动刷新与刷新间隔配置
 // @license      MIT
 // @updateURL    https://raw.githubusercontent.com/i-square/userscripts-hub/main/gemini/usage-display/gemini-usage-display.user.js
 // @downloadURL  https://raw.githubusercontent.com/i-square/userscripts-hub/main/gemini/usage-display/gemini-usage-display.user.js
@@ -24,298 +24,42 @@
 
 (() => {
   'use strict';
-  if (window.top !== window.self) return;
+  if (window.top !== window.self || document.getElementById('gq2-host')) return;
 
-  const INTERVAL_OPTIONS = [30, 60, 180, 300];
-  const CFG_PREFIX = 'gq2:cfg:';
-  const getCfg = (name, def) => GM_getValue(CFG_PREFIX + name, def);
-  const setCfg = (name, val) => GM_setValue(CFG_PREFIX + name, val);
-  const refreshPeriod = () => (Number(getCfg('intervalSec', 30)) || 30) * 1000;
+  const PERIOD_OPTIONS = [30, 60, 180, 300];
   const RPC_ID = 'jSf9Qc';
   const USAGE_TOKEN_TTL_MS = 5 * 60 * 1000;
   const IFRAME_SCRAPE_MAX_MS = 6000;
+  const RING_R = 18;
+  const RING_C = +(2 * Math.PI * RING_R).toFixed(3);
 
   const prefix = () => location.pathname.match(/^\/u\/\d+/)?.[0] || '';
   const key = name => `gq2:${prefix()}:${name}`;
-  const url = () => `${location.origin}${prefix()}/usage`;
+  const usageUrl = () => `${location.origin}${prefix()}/usage`;
   const $ = (s, r = document) => r.querySelector(s);
   const all = (s, r = document) => [...r.querySelectorAll(s)];
   const txt = e => (e?.textContent || '').replace(/\s+/g, ' ').trim();
-  const shown = e => !!e?.isConnected && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden' && e.getAttribute('data-visible') !== 'false';
-  const enabled = e => !!e && !e.disabled && e.getAttribute('aria-disabled') !== 'true';
-  const picker = () => all('button[data-test-id="bard-mode-menu-button"],button[aria-label*="模式选择器"],button[aria-label*="mode picker" i],button[aria-label*="model picker" i]').find(shown);
-  function rootMenu() {
-    const button = shown(anchor) ? anchor : picker();
-    const linked = document.getElementById(button?.getAttribute('aria-controls') || '');
-    if (shown(linked) && linked.matches('[role="menu"]')) return linked;
-    return all('[data-test-id="gem-mode-menu"], [role="menu"]').find(m =>
-      shown(m) && (m.matches('[data-test-id="gem-mode-menu"]') ||
-        (button?.id && m.getAttribute('aria-labelledby') === button.id) ||
-        m.querySelector('[data-test-id^="bard-mode-option-"]')));
-  }
-
-  function menuLines(e) {
-    return (e.innerText || '').split(/\n+/).map(t => t.trim())
-      .filter(t => t && !/^(check(?:_small)?|已选中|selected|keyboard_arrow_\w+)$/i.test(t));
-  }
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
   const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+  const shown = e => !!e?.isConnected && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  const getCfg = (name, def) => GM_getValue(`gq2:cfg:${name}`, def);
+  const setCfg = (name, val) => GM_setValue(`gq2:cfg:${name}`, val);
+  const refreshPeriod = () => (Number(getCfg('intervalSec', 30)) || 30) * 1000;
 
-  function label(e) {
-    const primary = $('.label', e);
-    if (primary) return txt(primary);
-    const lines = menuLines(e);
-    if (lines.length > 1 || /^check_small/.test(txt(e))) return lines[0] || '';
-    return txt(e).replace(/^(已选中|Selected|check)\s*/i, '').trim();
-  }
+  const SOURCE_LABELS = {
+    'official-graphql': 'GraphQL 主通道',
+    'batchexecute-rpc': 'RPC 兜底通道',
+    'html-rpc': 'HTML Token + RPC 兜底',
+    'iframe-rpc': '离屏 Token + RPC 兜底',
+    'dom-parse': '官方用量页直读'
+  };
 
-  // 优先精确命中原生属性（不加 shown 限制，兼容 display:contents 包装节点），再语义降级
-  function thinkTrigger() {
-    const menu = rootMenu();
-    if (!menu) return null;
-    const direct = menu.querySelector('[value="thinking_level"], [data-test-id*="thinking_level"], [data-test-id*="thinking-level"]');
-    if (direct) return direct;
-    return all('[aria-controls], [aria-haspopup], [role="menuitem"]', menu).find(e => {
-      if (!shown(e)) return false;
-      const meta = `${txt(e)} ${e.getAttribute('aria-label') || ''} ${e.getAttribute('value') || ''} ${e.getAttribute('data-test-id') || ''}`;
-      return /(思考等级|思考深度|推理等级|thinking[_\s-]*(level|effort|budget)|reasoning[_\s-]*effort)/i.test(meta);
-    }) || null;
-  }
-
-  // 仅匹配真正的选项角色，绝不匹配 [role="menuitem"] 以防误把触发器当选项
-  function thinkingOptions() {
-    const trigger = thinkTrigger();
-    if (!trigger) return [];
-    const linked = document.getElementById(trigger.getAttribute('aria-controls') || '');
-    const scope = linked && shown(linked) ? linked : trigger;
-    const radios = all('[role="menuitemradio"]', scope).filter(e => shown(e) && e !== trigger);
-    if (radios.length) return radios;
-    return all('[role="option"]', scope).filter(e => shown(e) && e !== trigger);
-  }
-
-  // 提取选项元数据：优先用原生唯一属性作为稳定 key，退化为标准化文案
-  function extractThinkingMeta(options) {
-    const rawKeys = options.map(e =>
-      (e.getAttribute('value') || e.dataset?.value || e.dataset?.level || e.dataset?.thinkingLevel || e.getAttribute('data-test-id') || '').trim().toLowerCase()
-    );
-    const hasUniqueAttr = rawKeys.every(Boolean) && new Set(rawKeys).size === options.length;
-    return options.map((e, i) => {
-      const name = label(e);
-      const code = levelCode(name);
-      const stableKey = hasUniqueAttr ? rawKeys[i] : code;
-      const checked = e.getAttribute('aria-checked') === 'true' || e.getAttribute('aria-selected') === 'true' || e.getAttribute('aria-pressed') === 'true';
-      return {
-        el: e,
-        key: stableKey,
-        code,
-        name,
-        description: txt($('.sublabel, .description, .mode-desc', e)) || menuLines(e).slice(1).join(' ') || name,
-        enabled: enabled(e),
-        checked
-      };
-    });
-  }
-
-  // 提取原生模型菜单中的模型选项（排除思考等级触发器及其子菜单）
-  function modelOptions() {
-    const menu = rootMenu();
-    if (!menu) return [];
-    const trigger = thinkTrigger();
-    const linked = trigger ? document.getElementById(trigger.getAttribute('aria-controls') || '') : null;
-    const isThinkingEl = e => e === trigger || trigger?.contains(e) || linked?.contains(e);
-    const candidates = all('[role="menuitemradio"], [role="menuitem"], button[data-test-id*="mode-option"]', menu)
-      .filter(e => shown(e) && !isThinkingEl(e));
-    return candidates.filter(e => !candidates.some(other => other !== e && other.contains(e)));
-  }
-
-  function normalizeModeName(raw) {
-    let s = String(raw || '').trim()
-      .replace(/^(?:已选(?:中)?模型|selected model|model selected)\s*[:：]\s*/i, '')
-      .replace(/^(?:Gemini\s*)?\d+(?:\.\d+)*\s+(?=[a-z])/i, '')
-      .replace(/^(已选中|Selected|check)\s*/i, '')
-      .replace(/^Gemini\s*/i, '')
-      .trim();
-    if (anchor) {
-      for (const badge of all('.picker-secondary-text', anchor).map(txt).filter(Boolean)) {
-        const escaped = badge.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        s = s.replace(new RegExp(`\\s+${escaped}$`, 'i'), '');
-      }
-    }
-    return s
-      .replace(/\s+(极低|低|中|高|极高|标准|深度|自动|关闭|Minimal|Low|Medium|High|Max|Auto|Off|Standard|Extended|Deep Think)$/i, '')
-      .trim()
-      .toLowerCase();
-  }
-
-  function modelOptionName(e) {
-    const primary = $('.mode-title, .label, .title, [data-test-id*="title"]', e);
-    if (primary) return normalizeModeName(txt(primary));
-    const lines = menuLines(e);
-    const versioned = lines.find(t => /^(?:Gemini\s*)?\d+(?:\.\d+)*\s+[a-z]/i.test(t));
-    if (versioned) return normalizeModeName(versioned);
-    if (lines.length && e.matches('[data-test-id^="bard-mode-option-"]')) return normalizeModeName(lines[0]);
-    const clone = e.cloneNode(true);
-    all('.sublabel, .mode-desc, .description, mat-icon, svg', clone).forEach(n => n.remove());
-    return normalizeModeName(txt(clone));
-  }
-
-  function levelCode(name) {
-    const value = String(name || '').trim().toLowerCase();
-    const map = {
-      '关闭': 'off', '关': 'off', 'off': 'off', 'none': 'off',
-      '自动': 'auto', 'auto': 'auto',
-      '极低': 'minimal', 'minimal': 'minimal',
-      '低': 'low', 'low': 'low',
-      '中': 'medium', '标准': 'medium', 'medium': 'medium', 'standard': 'medium',
-      '高': 'high', 'high': 'high',
-      '极高': 'max', '最高': 'max', 'max': 'max', 'extended': 'extended',
-      '深度思考': 'deep think', 'deep think': 'deep think'
-    };
-    return map[value] || value;
-  }
-
-  function normalizeSavedLevel(saved) {
-    if (!saved) return null;
-    if (typeof saved === 'string') return { key: levelCode(saved), code: levelCode(saved), name: saved };
-    if (typeof saved === 'object' && (saved.key || saved.name)) {
-      const code = saved.code || levelCode(saved.name || saved.key);
-      return { key: String(saved.key || code).toLowerCase(), code, name: saved.name || saved.key };
-    }
-    return null;
-  }
-
-  function matchesLevel(item, target) {
-    const t = normalizeSavedLevel(target);
-    if (!item || !t) return false;
-    const itemKey = String(item.key || levelCode(item.name)).toLowerCase();
-    const itemCode = item.code || levelCode(item.name);
-    return itemKey === t.key || itemCode === t.code || levelCode(item.name) === levelCode(t.name);
-  }
-
-  function getCachedLevels(mode) {
-    if (!mode) return null;
-    const raw = GM_getValue(key(`levels:${mode}`), null);
-    if (!raw) return null;
-    const arr = Array.isArray(raw) ? raw : Array.isArray(raw.items) ? raw.items : [];
-    const items = arr.filter(x => typeof x?.name === 'string' && x.name.length < 40)
-      .map(x => ({
-        key: x.key || levelCode(x.name),
-        code: x.code || levelCode(x.name),
-        name: x.name,
-        description: x.description || '',
-        enabled: x.enabled !== false
-      }));
-    return items.length ? items : null;
-  }
-
-  function saveCachedLevels(mode, items) {
-    if (!mode || !items?.length) return;
-    GM_setValue(key(`levels:${mode}`), {
-      items: items.map(({ key: k, code, name, description, enabled: en }) => ({ key: k, code, name, description, enabled: en })),
-      updatedAt: Date.now()
-    });
-  }
-
-  // 解析 /usage 页面 DOM
-  function parseQuota(doc) {
-    const result = {};
-    for (const [name, id] of [['current', 'current-usage'], ['weekly', 'weekly-usage']]) {
-      const row = doc.querySelector(`[data-testid="${id}"],[data-test-id="${id}"]`);
-      if (!row) return null;
-      const valueNode = all('strong', row).find(e => /\d+(?:[.,]\d+)?\s*[%％]/.test(txt(e)));
-      const raw = txt(valueNode).match(/(\d+(?:[.,]\d+)?)\s*[%％]/)?.[1];
-      if (raw == null) return null;
-      const used = Number(raw.replace(',', '.'));
-      if (!Number.isFinite(used) || used < 0 || used > 100) return null;
-      const reset = all('span', row).map(txt).filter(t => /重置|reset/i.test(t)).sort((a, b) => a.length - b.length)[0] || '';
-      result[name] = { used, reset };
-    }
-    return { ...result, time: Date.now(), source: 'dom-parse' };
-  }
-
-  function scrapeQuotaFuzzy(doc) {
-    if (!doc) return null;
-    const extractPct = node => {
-      if (!node) return null;
-      const m = (node.innerText || node.textContent || '').replace(/\u00a0/g, ' ').match(/(\d{1,3})\s*[%％]/);
-      if (!m) return null;
-      const n = Number(m[1]);
-      return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
-    };
-    const findNear = (text, regexes) => {
-      const norm = text.replace(/\u00a0/g, ' ');
-      for (const re of regexes) {
-        const flags = re.flags.includes('i') ? 'i' : '';
-        const fm = norm.match(new RegExp(re.source + '[\\s\\S]{0,120}?(\\d{1,3})\\s*[%％]', flags));
-        if (fm && Number(fm[1]) <= 100) return Number(fm[1]);
-        const rm = norm.match(new RegExp('(\\d{1,3})\\s*[%％][\\s\\S]{0,120}?' + re.source, flags));
-        if (rm && Number(rm[1]) <= 100) return Number(rm[1]);
-      }
-      return null;
-    };
-
-    let shortPct = null, weeklyPct = null;
-    for (const sel of ['[data-test-id="gxu-currently"]', '.gxu-currently', '[data-testid="gxu-currently"]']) {
-      const node = doc.querySelector(sel);
-      if (node) {
-        shortPct = extractPct(node) ?? extractPct(node.parentElement) ?? extractPct(node.nextElementSibling);
-        if (shortPct != null) break;
-      }
-    }
-    for (const sel of ['[data-test-id="gxu-weekly"]', '.gxu-weekly', '[data-testid="gxu-weekly"]']) {
-      const node = doc.querySelector(sel);
-      if (node) {
-        weeklyPct = extractPct(node) ?? extractPct(node.parentElement) ?? extractPct(node.nextElementSibling);
-        if (weeklyPct != null) break;
-      }
-    }
-    if (shortPct == null || weeklyPct == null) {
-      const plain = (doc.body?.innerText || doc.documentElement?.innerText || '');
-      if (shortPct == null) shortPct = findNear(plain, [/currently/i, /5[-\s]?hour/i, /5\s*小时/, /当前/, /目前/]);
-      if (weeklyPct == null) weeklyPct = findNear(plain, [/weekly/i, /本周/, /每周/, /\bweek\b/i]);
-    }
-    if (shortPct == null && weeklyPct == null) return null;
-    const out = { time: Date.now(), source: 'iframe-scrape' };
-    if (shortPct != null) out.current = { used: shortPct, reset: '' };
-    if (weeklyPct != null) out.weekly = { used: weeklyPct, reset: '' };
-    return out;
-  }
-
-  if (document.getElementById('gq2-host')) return;
-
-  let anchor, host, shadow, levelBox, status, quotaBox, refreshBtn;
+  let host, quotaBox, refreshBtn;
   let quotaCards = [];
   let panelObserver, observedBox = null;
-  const RING_R = 18;
-  const RING_C = +(2 * Math.PI * RING_R).toFixed(3);
-  let busy = false, signature = '', mountTimer, lastLaunch = 0;
-  let activeAbort = null, requesting = false, nextFetch = 0, failures = 0;
   let account = prefix(), listeners = [];
-  let suppressPickerHint = false;
-  let pendingModelSaveUntil = 0;
-  let statusTimer = 0, sendRefreshTimers = [];
-  let menuCmdIds = [];
-
-  const restoredModelAccounts = new Set();
-  const restoredModes = new Set();
+  let activeAbort = null, requesting = false, nextFetch = 0, lastLaunch = 0, failures = 0, generation = 0;
+  let mountTimer = 0, sendRefreshTimers = [], menuCmdIds = [];
   const usageTokenCacheMap = new Map();
-  const hiddenPickerHints = new Map();
-  let controller = new AbortController();
-  const active = () => !controller.signal.aborted;
-
-  const operationStyle = document.createElement('style');
-  operationStyle.id = 'gq2-operation-style';
-  operationStyle.textContent = `
-    html[data-gq-model-operation] [role="menu"]:has([data-test-id^="bard-mode-option-"]),
-    html[data-gq-model-operation] [role="menu"][aria-labelledby^="base-ui-"]:has([role="menuitemradio"]),
-    html[data-gq-model-operation] [data-test-id="gem-mode-menu"],
-    html[data-gq-model-operation] [data-test-id="gem-mode-menu"] [role="menu"],
-    html[data-gq-model-operation] gem-popover:has([data-test-id="gem-mode-menu"]),
-    html[data-gq-model-operation] [popover]:has([data-test-id="gem-mode-menu"]) {
-      opacity:0!important;pointer-events:none!important;transition:none!important;animation:none!important;
-    }
-  `;
-  document.head.append(operationStyle);
 
   function makeButton(name, fn, title = '') {
     const b = document.createElement('button');
@@ -330,31 +74,16 @@
     return b;
   }
 
-  function showStatus(text, duration = 8000) {
-    if (!status) return;
-    clearTimeout(statusTimer);
-    status.textContent = text || '';
-    if (text && duration > 0) statusTimer = setTimeout(() => { status.textContent = ''; }, duration);
-  }
-
   function panel() {
     host = document.createElement('div');
     host.id = 'gq2-host';
-    shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
     style.textContent = `
-      :host {display:block;position:fixed;left:0;top:0;margin:0;padding:0;width:max-content;z-index:45;font:13px/1.4 "Google Sans",Roboto,Arial,sans-serif;color:var(--gem-sys-color--on-surface,#444746);color-scheme:light dark;pointer-events:auto}
-      :host([hidden]) {display:none}
-      .card {display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:8px 10px;box-sizing:border-box;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:14px;background:var(--gem-sys-color--surface,#fff);box-shadow:0 4px 16px rgba(0,0,0,.08),0 1px 3px rgba(0,0,0,.06)}
-      .levels {display:flex;align-items:center;justify-content:center;flex-wrap:nowrap;gap:0;padding:2px;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:10px;background:color-mix(in srgb,currentColor 4%,transparent);box-sizing:border-box}
-      .caption {display:none}
-      button {appearance:none;font:inherit;color:inherit;border:0;background:transparent;border-radius:7px;padding:0 8px;min-width:28px;height:24px;cursor:pointer;line-height:24px;white-space:nowrap;box-sizing:border-box}
-      button:hover {background:color-mix(in srgb,currentColor 8%,transparent)}
-      button:focus-visible {outline:2px solid #4285f4;outline-offset:1px}
-      button[aria-pressed="true"] {font-weight:600;background:color-mix(in srgb,currentColor 13%,transparent);box-shadow:0 1px 2px #0001}
-      button:disabled {opacity:.45;cursor:wait}
-      .quota {display:flex;align-items:center;justify-content:center;gap:8px;font-variant-numeric:tabular-nums;white-space:nowrap}
-      .quota .quota-card {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:2px 4px;border-radius:8px;min-width:0;height:auto;line-height:1.2;--bar-color:#67a76f;background:transparent}
+      :host {display:block;position:fixed;left:0;top:0;margin:0;padding:0;width:max-content;z-index:45;font:12px/1.3 "Google Sans",Roboto,Arial,sans-serif;color:var(--gem-sys-color--on-surface,#444746);color-scheme:light dark;pointer-events:auto}
+      .card {display:flex;align-items:center;gap:8px;padding:7px 10px;box-sizing:border-box;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:14px;background:var(--gem-sys-color--surface,#fff);box-shadow:0 4px 16px rgba(0,0,0,.08),0 1px 3px rgba(0,0,0,.06)}
+      .quota {display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums;white-space:nowrap}
+      .quota .quota-card {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:2px 4px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer;--bar-color:#67a76f;line-height:1.2}
       .quota .quota-card:hover {background:color-mix(in srgb,currentColor 6%,transparent)}
       .quota .quota-card[data-state="warning"] {--bar-color:#b66c0d}
       .quota .quota-card[data-state="critical"] {--bar-color:#cb5058}
@@ -366,12 +95,10 @@
       .quota-value {position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;color:var(--bar-color);letter-spacing:-.2px}
       .quota .quota-card[data-state="pending"] .quota-value {color:inherit;opacity:.55;font-weight:400}
       .quota-label {font-size:10px;line-height:12px;opacity:.65}
-      .quota .quota-refresh {padding:0;margin-left:0;min-width:24px;width:24px;height:24px;font-size:15px;opacity:.55}
-      .quota .quota-refresh:hover {opacity:1}
-      .quota .quota-refresh.busy {animation:gq2-spin 1.2s linear infinite;pointer-events:none}
+      .quota-refresh {padding:0;min-width:24px;width:24px;height:24px;font-size:15px;opacity:.55}
+      .quota-refresh:hover {opacity:1}
+      .quota-refresh.busy {animation:gq2-spin 1.2s linear infinite;pointer-events:none}
       @keyframes gq2-spin {from {transform:rotate(0deg)} to {transform:rotate(360deg)}}
-      .status {font-size:11px;max-width:180px;line-height:15px;white-space:normal;word-break:break-word;color:var(--gem-sys-color--error,#b3261e);text-align:center}
-      .status:empty {display:none}
       @media(prefers-color-scheme:dark) {
         :host {color:var(--gem-sys-color--on-surface,#c4c7c5)}
         .card {background:var(--gem-sys-color--surface,#1e1f20);box-shadow:0 4px 16px rgba(0,0,0,.32),0 1px 3px rgba(0,0,0,.24)}
@@ -379,20 +106,16 @@
         .quota .quota-card[data-state="warning"] {--bar-color:#f1bd68}
         .quota .quota-card[data-state="critical"] {--bar-color:#f28b82}
       }
-      @media(prefers-reduced-motion:reduce) {.ring-fill {transition:none}.quota .quota-refresh.busy {animation:none}}
+      @media(prefers-reduced-motion:reduce) {.ring-fill {transition:none}.quota-refresh.busy {animation:none}}
     `;
+
     const wrap = document.createElement('div');
     wrap.className = 'card';
-    levelBox = document.createElement('div');
-    levelBox.className = 'levels';
-    levelBox.setAttribute('role', 'group');
-    levelBox.setAttribute('aria-label', '思考等级');
-
-    const q = document.createElement('div');
-    q.className = 'quota';
+    quotaBox = document.createElement('div');
+    quotaBox.className = 'quota';
     const NS = 'http://www.w3.org/2000/svg';
     quotaCards = [['current', '当前周期'], ['weekly', '本周']].map(([period, name]) => {
-      const button = makeButton('', () => window.open(url(), '_blank', 'noopener'), '在新标签页查看官方用量详情');
+      const button = makeButton('', () => window.open(usageUrl(), '_blank', 'noopener'), '在新标签页查看官方用量详情');
       button.className = 'quota-card';
       button.dataset.period = period;
       button.dataset.state = 'pending';
@@ -430,16 +153,11 @@
       button.append(ringBox, label);
       return { period, name, button, value, track: ringBox, fill };
     });
-    quotaBox = q;
-    quotaCards.forEach(card => q.append(card.button));
+    quotaCards.forEach(card => quotaBox.append(card.button));
     refreshBtn = makeButton('↻', () => refreshQuota(true), '立即刷新用量');
     refreshBtn.className = 'quota-refresh';
     refreshBtn.setAttribute('aria-label', '立即刷新用量');
-    q.append(refreshBtn);
-    status = document.createElement('div');
-    status.className = 'status';
-    status.setAttribute('role', 'status');
-    wrap.append(levelBox, q, status);
+    wrap.append(quotaBox, refreshBtn);
     shadow.append(style, wrap);
 
     host.addEventListener('click', e => e.stopPropagation());
@@ -450,11 +168,12 @@
     }
   }
 
-  function composerBox(anchorEl) {
-    const textbox = all('[role="textbox"][contenteditable="true"],textarea').find(shown) || $('[role="textbox"],textarea');
-    const field = textbox?.closest('.text-input-field') || textbox || anchorEl;
-    const form = textbox?.closest('form') || anchorEl?.closest('form');
-    const area = field?.closest('input-area-v2') || field?.closest('fieldset');
+  function composerBox() {
+    const textbox = all('[role="textbox"][contenteditable="true"],textarea').find(shown);
+    if (!textbox) return null;
+    const field = textbox.closest('.text-input-field') || textbox;
+    const form = textbox.closest('form');
+    const area = field.closest('input-area-v2') || field.closest('fieldset');
     const outer = form || area || field;
     const r = outer?.getBoundingClientRect();
     if (r && r.width >= 240 && r.height <= 360) return outer;
@@ -464,17 +183,17 @@
   }
 
   function positionPanel() {
-    if (!host?.isConnected || host.hidden || !shown(anchor)) { if (host) host.style.display = 'none'; return; }
-    const box = composerBox(anchor);
+    if (!host) return;
+    const box = getCfg('visible', true) ? composerBox() : null;
     if (!box || !box.isConnected || !shown(box)) { host.style.display = 'none'; return; }
     const rect = box.getBoundingClientRect();
     if (!rect.width || rect.bottom < 0 || rect.top > window.innerHeight) { host.style.display = 'none'; return; }
+    if (host.parentNode !== document.body) document.body.appendChild(host);
     const pr = host.getBoundingClientRect();
-    const pw = pr.width || 160, ph = pr.height || 110;
-    const gap = 14;
+    const pw = pr.width || 126, ph = pr.height || 64;
     const maxLeft = window.innerWidth - pw - 10;
     if (maxLeft < rect.right + 4) { host.style.display = 'none'; return; }
-    const left = Math.min(Math.round(rect.right + gap), Math.round(maxLeft));
+    const left = Math.min(Math.round(rect.right + 14), Math.round(maxLeft));
     const top = Math.round(clamp(rect.top + (rect.height - ph) / 2, 8, Math.max(8, window.innerHeight - ph - 8)));
     host.style.display = 'block';
     if (host.style.left !== `${left}px`) host.style.left = `${left}px`;
@@ -486,438 +205,6 @@
       observedBox = box;
     }
   }
-
-  function checkAccountChange() {
-    const cur = prefix();
-    if (account === cur) return false;
-    activeAbort?.();
-    account = cur;
-    lastLaunch = 0;
-    nextFetch = 0;
-    failures = 0;
-    requesting = false;
-    signature = '';
-    observeAccount();
-    renderQuota();
-    return true;
-  }
-
-  function place() {
-    checkAccountChange();
-    const next = picker();
-    if (!next) {
-      if (host) host.style.display = 'none';
-      return;
-    }
-    if (!host) panel();
-    host.hidden = false;
-    if (host.parentNode !== document.body) document.body.appendChild(host);
-
-    if (anchor !== next) signature = '';
-    anchor = next;
-    const sig = `${location.pathname}|${next.getAttribute('aria-label')}`;
-    if (signature !== sig && !busy) {
-      signature = sig;
-      const curMode = modeName();
-      if (curMode && Date.now() < pendingModelSaveUntil) {
-        GM_setValue(key('selected:model'), curMode);
-        pendingModelSaveUntil = 0;
-      }
-      renderPassiveLevels();
-      maybeRestoreSavedState();
-    }
-    positionPanel();
-    renderQuota();
-  }
-
-  // 先恢复上次模型，再级联恢复该模型的思考等级
-  function maybeRestoreSavedState() {
-    if (busy || !anchor) return;
-    if (!getCfg('autoRestore', true)) { renderPassiveLevels(); return; }
-    const acct = prefix();
-    const savedModel = normalizeModeName(GM_getValue(key('selected:model'), ''));
-
-    if (!restoredModelAccounts.has(acct)) {
-      restoredModelAccounts.add(acct);
-      const curMode = modeName();
-      if (savedModel && curMode && curMode !== savedModel) {
-        setTimeout(async () => {
-          if (!busy && shown(anchor) && modeName() !== savedModel) {
-            await restoreModel(savedModel);
-          }
-          maybeRestoreSavedLevel();
-        }, 350);
-        return;
-      }
-    }
-    maybeRestoreSavedLevel();
-  }
-
-  async function restoreModel(targetMode) {
-    if (busy || !shown(anchor) || !targetMode) return false;
-    if (modeName() === targetMode) return true;
-    if (rootMenu() || all('[role="dialog"]').some(shown)) return false;
-
-    busy = true;
-    const before = focusedElement();
-    const operatedPicker = anchor;
-    suppressPickerHint = true;
-    updatePickerHints();
-    document.documentElement.setAttribute('data-gq-model-operation', '');
-    let ownsMenu = false;
-    let switched = false;
-
-    try {
-      levelBox?.querySelectorAll('button').forEach(b => { b.disabled = true; });
-      if (!rootMenu()) {
-        ownsMenu = true;
-        await activate(anchor, rootMenu);
-      }
-      const options = await until(() => {
-        const list = modelOptions();
-        return list.length ? list : null;
-      });
-      const target =
-        options.find(e => modelOptionName(e) === targetMode) ||
-        options.find(e => {
-          const n = modelOptionName(e);
-          return n && (n.includes(targetMode) || targetMode.includes(n));
-        });
-
-      if (target && enabled(target)) {
-        if (target.getAttribute('aria-checked') !== 'true') {
-          target.click();
-          await until(() => modeName() === targetMode || !rootMenu(), 2500);
-        }
-        switched = true;
-      }
-    } catch {
-      // 静默回退
-    } finally {
-      if (ownsMenu && rootMenu()) {
-        const menu = rootMenu();
-        menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true }));
-        for (let i = 0; i < 10 && rootMenu(); i++) await sleep(20);
-        if (rootMenu()) {
-          anchor.click();
-          for (let i = 0; i < 10 && rootMenu(); i++) await sleep(20);
-        }
-      }
-      document.documentElement.removeAttribute('data-gq-model-operation');
-      busy = false;
-      signature = `${location.pathname}|${anchor?.getAttribute('aria-label')}`;
-      renderPassiveLevels();
-      levelBox?.querySelectorAll('button').forEach(b => { b.disabled = b.dataset.available === 'false'; });
-      const focusTarget = before?.isConnected && before !== operatedPicker && before !== document.body && before !== document.documentElement ? before : null;
-      leavePicker(operatedPicker, focusTarget || host);
-      focusTarget?.focus({ preventScroll: true });
-      updatePickerHints();
-      setTimeout(updatePickerHints, 150);
-      setTimeout(updatePickerHints, 650);
-    }
-    return switched;
-  }
-
-  // 仅在需要恢复已保存等级，或按钮出现缓存外的新角标时才静默操作菜单
-  function maybeRestoreSavedLevel() {
-    if (busy || !anchor) return;
-    const mode = modeName();
-    if (!mode || /^(自动|auto)$/.test(mode)) return;
-    const sessionKey = `${prefix()}:${mode}`;
-    if (restoredModes.has(sessionKey)) return;
-
-    const saved = normalizeSavedLevel(GM_getValue(key(`selected:${mode}`), null));
-    const current = nativeSelectedLevel();
-    const cached = getCachedLevels(mode);
-    const badgeUnknown = !!(current && cached && !cached.some(item => matchesLevel(item, current)));
-    const needsRestore = !!(saved && (!current || !matchesLevel({ key: levelCode(current), code: levelCode(current), name: current }, saved)));
-
-    restoredModes.add(sessionKey);
-    const initialRead = !saved && !current && anchor.closest('header,form') && !/^(自动|auto)$/.test(mode);
-    if (!needsRestore && !badgeUnknown && !initialRead) return;
-
-    setTimeout(() => {
-      if (busy || !shown(anchor) || modeName() !== mode) return;
-      if (needsRestore) {
-        const now = nativeSelectedLevel();
-        if (!now || !matchesLevel({ key: levelCode(now), code: levelCode(now), name: now }, saved)) {
-          scan(saved, true);
-        }
-      } else if (badgeUnknown || initialRead) {
-        scan(null, true);
-      }
-    }, 350);
-  }
-
-  function renderLevels() {
-    const options = thinkingOptions();
-    if (!options.length || !host?.isConnected) return false;
-    const mode = modeName();
-    const metaList = extractThinkingMeta(options);
-    const caption = document.createElement('span');
-    caption.textContent = '思考';
-    caption.className = 'caption';
-    const buttons = metaList.map(item => {
-      if (item.checked && mode) {
-        GM_setValue(key(`selected:${mode}`), { key: item.key, code: item.code, name: item.name });
-      }
-      const b = makeButton(item.name, () => scan(item), item.description);
-      b.setAttribute('aria-pressed', String(item.checked));
-      b.disabled = !item.enabled;
-      b.dataset.available = String(item.enabled);
-      return b;
-    });
-    levelBox.replaceChildren(caption, ...buttons);
-    saveCachedLevels(mode, metaList);
-    return true;
-  }
-
-  function modeName() {
-    if (!anchor) return '';
-    const primary = txt($('.picker-primary-text', anchor));
-    if (primary) return normalizeModeName(primary);
-    const native = anchor.getAttribute('aria-label') || '';
-    const quoted = native.match(/[“"「]([^”"」]+)[”"」]/)?.[1] || native;
-    return normalizeModeName(quoted);
-  }
-
-  function nativeSelectedLevel() {
-    if (!anchor) return null;
-    const mode = modeName();
-    const cached = getCachedLevels(mode);
-    const badges = all('.picker-secondary-text', anchor).map(txt).filter(Boolean);
-
-    if (cached) {
-      for (const b of badges) {
-        const hit = cached.find(item => matchesLevel(item, b));
-        if (hit) return hit.name;
-      }
-    }
-    const candidateBadge = badges.find(t => t.length <= 24 && !/^\d+(\.\d+)?$/.test(t));
-    if (candidateBadge) return candidateBadge;
-
-    const aria = anchor.getAttribute('aria-label') || '';
-    if (cached) {
-      for (const item of cached) {
-        const escaped = item.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (new RegExp(`(?:\\s|^)${escaped}(?=[”"」]|$)`, 'i').test(aria)) return item.name;
-      }
-    }
-    const ariaMatch = aria.match(/(?:\s|^)(极低|低|中|高|极高|标准|深度|自动|关闭|Minimal|Low|Medium|High|Max|Auto|Off|Standard|Extended|Deep Think)(?=[”"」]|$)/i)?.[1];
-    if (ariaMatch) return ariaMatch;
-
-    // 新版顶栏仅显示模型，无法从缺失的角标推断当前等级。
-    if (anchor.closest('header,form') && !anchor.closest('.text-input-field')) return null;
-    // 部分模型（如 Carbon/Flash）处于默认档位时不显示角标，回退到首个 low 档或“低”
-    if (/hydrogen|argon|carbon|flash/.test(mode)) {
-      const lowItem = cached?.find(item => item.code === 'low');
-      return lowItem ? lowItem.name : '低';
-    }
-    return null;
-  }
-
-  function renderPassiveLevels() {
-    if (!anchor || !levelBox) return;
-    const mode = modeName();
-    const cached = getCachedLevels(mode);
-    const english = /^en(?:-|$)/i.test(document.documentElement.lang || '');
-    const fallback = (english ? ['Low', 'Medium', 'High'] : ['低', '中', '高']).map(name => ({
-      key: levelCode(name), code: levelCode(name), name, description: '', enabled: true
-    }));
-    levelBox.hidden = !getCfg('showLevels', true) || /^(自动|auto)$/.test(mode);
-    levelBox.style.display = levelBox.hidden ? 'none' : '';
-    const items = cached || fallback;
-    const selected = nativeSelectedLevel() || GM_getValue(key(`selected:${mode}`), null);
-    const caption = document.createElement('span');
-    caption.textContent = '思考';
-    caption.className = 'caption';
-    const buttons = items.map(item => {
-      const b = makeButton(item.name, () => scan(item), item.description || `切换到${item.name}思考等级`);
-      b.setAttribute('aria-pressed', String(selected != null && matchesLevel(item, selected)));
-      b.disabled = item.enabled === false;
-      b.dataset.available = String(item.enabled !== false);
-      return b;
-    });
-    levelBox.replaceChildren(caption, ...buttons);
-  }
-
-  async function until(fn, timeout = 2500) {
-    const start = Date.now();
-    while (active() && anchor?.isConnected) {
-      const value = fn();
-      if (value) return value;
-      if (Date.now() - start > timeout) throw new Error('原生菜单未响应');
-      await sleep(30);
-    }
-    throw new Error('页面布局已切换，请重试');
-  }
-
-  async function activate(e, check) {
-    if (!enabled(e)) throw new Error('当前控件不可用');
-    e.click();
-    await sleep(40);
-    if (check()) return;
-    e.focus({ preventScroll: true });
-    if (e.matches('[role="menuitem"][aria-haspopup="menu"]')) {
-      const key = getComputedStyle(e).direction === 'rtl' ? 'ArrowLeft' : 'ArrowRight';
-      e.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, composed: true }));
-      await sleep(40);
-      if (check()) return;
-    }
-    for (const type of ['keydown', 'keyup']) e.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
-    await sleep(0);
-    if (check()) return;
-    e.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true, pointerType: 'mouse', button: 0, buttons: 1 }));
-    e.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, composed: true, pointerType: 'mouse', button: 0, buttons: 0 }));
-    await until(check);
-  }
-
-  function focusedElement() {
-    let e = document.activeElement;
-    while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
-    return e;
-  }
-
-  function isPickerHint(e) {
-    const description = (anchor?.getAttribute('aria-describedby') || '').split(/\s+/)
-      .map(id => txt(document.getElementById(id))).filter(Boolean);
-    const value = txt(e);
-    return description.includes(value) || /^(切换模型|切換模型|Switch model|Switch mode|Change model)\s*[（(]/i.test(value);
-  }
-
-  function updatePickerHints() {
-    for (const [e, previous] of hiddenPickerHints) {
-      if (!e.isConnected) { hiddenPickerHints.delete(e); continue; }
-      if (!suppressPickerHint || !isPickerHint(e)) {
-        if (previous.value) e.style.setProperty('visibility', previous.value, previous.priority);
-        else e.style.removeProperty('visibility');
-        hiddenPickerHints.delete(e);
-      }
-    }
-    if (!suppressPickerHint) return;
-    for (const e of all('mat-tooltip-component,.mat-mdc-tooltip,.mat-tooltip,[role="tooltip"]')) {
-      if (!shown(e) || !isPickerHint(e) || hiddenPickerHints.has(e)) continue;
-      hiddenPickerHints.set(e, { value: e.style.getPropertyValue('visibility'), priority: e.style.getPropertyPriority('visibility') });
-      e.style.setProperty('visibility', 'hidden', 'important');
-    }
-  }
-
-  function leavePicker(button, relatedTarget) {
-    if (!button?.isConnected) return;
-    if (document.activeElement === button) button.blur();
-    for (const type of ['pointerout', 'pointerleave']) button.dispatchEvent(new PointerEvent(type, {
-      bubbles: type === 'pointerout', composed: true, pointerType: 'mouse', relatedTarget
-    }));
-    for (const type of ['mouseout', 'mouseleave']) button.dispatchEvent(new MouseEvent(type, {
-      bubbles: type === 'mouseout', composed: true, relatedTarget
-    }));
-  }
-
-  async function scan(choice, isAutoRestore = false) {
-    if (busy || !shown(anchor)) return;
-    const mode = modeName();
-    const targetObj = normalizeSavedLevel(choice);
-    const curBadge = nativeSelectedLevel();
-
-    if (targetObj && !isAutoRestore && curBadge && matchesLevel({ key: levelCode(curBadge), code: levelCode(curBadge), name: curBadge }, targetObj)) {
-      if (mode) GM_setValue(key(`selected:${mode}`), targetObj);
-      renderPassiveLevels();
-      return;
-    }
-    if (!targetObj && (rootMenu() || all('[role="dialog"]').some(shown))) return;
-
-    busy = true;
-    showStatus('');
-    const before = focusedElement();
-    const fromShortcut = !!shadow?.contains(before);
-    const operatedPicker = anchor;
-    suppressPickerHint = true;
-    updatePickerHints();
-    document.documentElement.setAttribute('data-gq-model-operation', '');
-    let ownsMenu = false;
-
-    try {
-      levelBox.querySelectorAll('button').forEach(b => { b.disabled = true; });
-      if (!rootMenu()) {
-        ownsMenu = true;
-        await activate(anchor, rootMenu);
-      }
-      const trigger = await until(thinkTrigger);
-      if (!thinkingOptions().length) await activate(trigger, () => thinkingOptions().length);
-
-      const options = thinkingOptions();
-      const metaList = extractThinkingMeta(options);
-      saveCachedLevels(mode, metaList);
-
-      if (targetObj) {
-        const target = metaList.find(item => matchesLevel(item, targetObj));
-        if (!target) {
-          // 谷歌改名或移除了旧档位：自动更新真实按钮列表并清除失效记忆
-          const activeItem = metaList.find(m => m.checked);
-          if (mode) GM_setValue(key(`selected:${mode}`), activeItem ? { key: activeItem.key, code: activeItem.code, name: activeItem.name } : null);
-          renderLevels();
-          if (!isAutoRestore) showStatus('档位已更新，请重新选择');
-          return;
-        }
-        if (!target.enabled) {
-          if (!isAutoRestore) throw new Error('这个等级在当前模型不可用');
-        } else {
-          if (!target.checked) {
-            target.el.click();
-            await until(() => {
-              if (!rootMenu()) return true; // 选中后菜单自动关闭也视为完成
-              const latest = extractThinkingMeta(thinkingOptions());
-              const hit = latest.find(m => matchesLevel(m, target));
-              const badge = nativeSelectedLevel();
-              return hit?.checked || (badge && matchesLevel(target, badge));
-            });
-          }
-          if (mode) GM_setValue(key(`selected:${mode}`), { key: target.key, code: target.code, name: target.name });
-        }
-      }
-      if (targetObj) renderPassiveLevels();
-      else if (!renderLevels()) renderPassiveLevels();
-      if (!isAutoRestore) showStatus('');
-    } catch (e) {
-      if (!isAutoRestore) {
-        showStatus(`${e.message}，可点此重试`);
-        if (!levelBox.querySelector('button')) levelBox.append(makeButton('重试', () => scan()));
-      } else {
-        renderPassiveLevels();
-      }
-    } finally {
-      if ((ownsMenu || targetObj) && rootMenu()) {
-        const menu = rootMenu();
-        menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true }));
-        for (let i = 0; i < 10 && rootMenu(); i++) await sleep(20);
-        if (rootMenu()) {
-          anchor.click();
-          for (let i = 0; i < 10 && rootMenu(); i++) await sleep(20);
-        }
-      }
-      document.documentElement.removeAttribute('data-gq-model-operation');
-      busy = false;
-      signature = `${location.pathname}|${anchor?.getAttribute('aria-label')}`;
-      levelBox?.querySelectorAll('button').forEach(b => { b.disabled = b.dataset.available === 'false'; });
-      const focusTarget = fromShortcut
-        ? levelBox?.querySelector('button[aria-pressed="true"]:not(:disabled)')
-        : before?.isConnected && before !== operatedPicker && before !== document.body && before !== document.documentElement ? before : null;
-      leavePicker(operatedPicker, focusTarget || host);
-      focusTarget?.focus({ preventScroll: true });
-      updatePickerHints();
-      setTimeout(updatePickerHints, 150);
-      setTimeout(updatePickerHints, 650);
-    }
-  }
-
-  const SOURCE_LABELS = {
-    'official-graphql': 'GraphQL 主通道',
-    'batchexecute-rpc': 'RPC 兜底通道',
-    'html-rpc': 'HTML Token + RPC 兜底',
-    'iframe-rpc': '离屏 Token + RPC 兜底',
-    'iframe-scrape': '离屏 DOM 兜底',
-    'dom-parse': '官方用量页直读'
-  };
 
   function renderQuota() {
     if (!quotaBox) return;
@@ -945,6 +232,23 @@
         ? `立即刷新用量（上次同步 ${new Date(q.time).toLocaleTimeString()}）`
         : '立即刷新用量';
     }
+  }
+
+  // 解析 /usage 页面 DOM
+  function parseQuota(doc) {
+    const result = {};
+    for (const [name, id] of [['current', 'current-usage'], ['weekly', 'weekly-usage']]) {
+      const row = doc.querySelector(`[data-testid="${id}"],[data-test-id="${id}"]`);
+      if (!row) return null;
+      const valueNode = all('strong', row).find(e => /\d+(?:[.,]\d+)?\s*[%％]/.test(txt(e)));
+      const raw = txt(valueNode).match(/(\d+(?:[.,]\d+)?)\s*[%％]/)?.[1];
+      if (raw == null) return null;
+      const used = Number(raw.replace(',', '.'));
+      if (!Number.isFinite(used) || used < 0 || used > 100) return null;
+      const reset = all('span', row).map(txt).filter(t => /重置|reset/i.test(t)).sort((a, b) => a.length - b.length)[0] || '';
+      result[name] = { used, reset };
+    }
+    return { ...result, time: Date.now(), source: 'dom-parse' };
   }
 
   // ==================== 用量通道 1：官方 Oxygen GraphQL（主力） ====================
@@ -1051,7 +355,7 @@
     return parseUsageResponse(raw);
   }
 
-  // ==================== 用量通道 2/3/4：batchexecute RPC + HTML 抠参 + 离屏 iframe（兜底） ====================
+  // ==================== 用量通道 2/3/4：batchexecute RPC + HTML 抠参 + 离屏 iframe ====================
   function getWizConfig(win) {
     const target = win || (typeof unsafeWindow === 'undefined' ? window : unsafeWindow);
     const data = target?.WIZ_global_data || {};
@@ -1228,10 +532,10 @@
       iframe.style.cssText = 'position:fixed;left:-9999px;top:0;width:800px;height:600px;opacity:0;pointer-events:none;border:0;';
       iframe.src = `${location.origin}${acctPrefix}/usage?pageId=none&t=${Date.now()}`;
 
-      let settled = false, pollTimer = 0;
-      const started = Date.now();
+      let settled = false, pollTimer = 0, maxTimer = 0;
       const cleanup = () => {
         clearInterval(pollTimer);
+        clearTimeout(maxTimer);
         try { iframe.remove(); } catch {}
       };
       const done = (ok, val) => {
@@ -1250,52 +554,42 @@
           if (win) {
             const cfg = getWizConfig(win);
             if (wizReady(cfg)) {
-              try {
-                const rpcVal = await fetchViaBatchRpc(cfg, acctPrefix, 'iframe-rpc');
-                return done(true, rpcVal);
-              } catch {}
+              try { return done(true, await fetchViaBatchRpc(cfg, acctPrefix, 'iframe-rpc')); } catch {}
             }
           }
           if (doc) {
             const exact = parseQuota(doc);
-            if (exact) { exact.source = 'iframe-scrape'; return done(true, exact); }
-            const fuzzy = scrapeQuotaFuzzy(doc);
-            if (fuzzy) return done(true, fuzzy);
+            if (exact) return done(true, { ...exact, source: 'dom-parse' });
           }
-          if (Date.now() - started >= IFRAME_SCRAPE_MAX_MS) {
-            done(false, new Error('离屏兜底读取超时'));
-          }
-        } catch {
-          if (Date.now() - started >= IFRAME_SCRAPE_MAX_MS) {
-            done(false, new Error('离屏兜底访问失败'));
-          }
-        }
+        } catch {}
       };
 
       iframe.addEventListener('load', () => {
         poll();
-        pollTimer = setInterval(poll, 350);
+        pollTimer = setInterval(poll, 400);
       });
       iframe.addEventListener('error', () => done(false, new Error('离屏 iframe 加载失败')));
-      setTimeout(() => { if (!settled) poll(); }, IFRAME_SCRAPE_MAX_MS + 100);
+      maxTimer = setTimeout(() => done(false, new Error('离屏兜底读取超时')), IFRAME_SCRAPE_MAX_MS);
       (document.body || document.documentElement).appendChild(iframe);
     });
   }
 
   // ==================== 用量调度（4 级自动降级） ====================
   async function refreshQuota(force = false) {
-    if (document.hidden || requesting || (!force && Date.now() < nextFetch) || Date.now() - lastLaunch < 5000) return;
+    if (!getCfg('visible', true) || document.hidden || requesting || (!force && Date.now() < nextFetch) || Date.now() - lastLaunch < 5000) return;
     const requestAccount = prefix();
+    const gen = generation;
     const period = refreshPeriod();
     lastLaunch = Date.now();
     requesting = true;
     nextFetch = Date.now() + period;
     renderQuota();
 
+    const stillValid = () => generation === gen && prefix() === requestAccount;
     const finish = (value, error) => {
       activeAbort = null;
       requesting = false;
-      if (prefix() !== requestAccount) { nextFetch = 0; renderQuota(); return; }
+      if (!stillValid()) { nextFetch = 0; renderQuota(); return; }
       if (value) {
         failures = 0;
         GM_setValue(key('quota'), value);
@@ -1314,46 +608,25 @@
       if (value) { finish(value, ''); return; }
     }
 
-    const stillValid = () => active() && prefix() === requestAccount;
+    const channels = [
+      ['GraphQL', () => fetchViaGraphQL()],
+      ['RPC', () => fetchViaBatchRpc(getWizConfig(), requestAccount, 'batchexecute-rpc')],
+      ['HTML', () => fetchViaUsageHtml(requestAccount)],
+      ['Iframe', () => fetchViaHiddenIframe(requestAccount)]
+    ];
     const errors = [];
-
-    try {
-      const val = await fetchViaGraphQL();
-      if (!stillValid()) { requesting = false; nextFetch = 0; return; }
-      return finish(val, '');
-    } catch (e) {
-      if (e.message === 'ABORTED' || !stillValid()) { requesting = false; return; }
-      errors.push(`GraphQL:${e.message}`);
+    for (const [name, run] of channels) {
+      try {
+        const val = await run();
+        if (!stillValid()) { requesting = false; activeAbort = null; renderQuota(); return; }
+        finish(val, '');
+        return;
+      } catch (e) {
+        if (!stillValid()) { requesting = false; activeAbort = null; renderQuota(); return; }
+        errors.push(`${name}:${e?.message || e}`);
+      }
     }
-
-    try {
-      const val = await fetchViaBatchRpc(getWizConfig(), requestAccount, 'batchexecute-rpc');
-      if (!stillValid()) { requesting = false; nextFetch = 0; return; }
-      return finish(val, '');
-    } catch (e) {
-      if (e.message === 'ABORTED' || !stillValid()) { requesting = false; return; }
-      errors.push(`RPC:${e.message}`);
-    }
-
-    try {
-      const val = await fetchViaUsageHtml(requestAccount);
-      if (!stillValid()) { requesting = false; nextFetch = 0; return; }
-      return finish(val, '');
-    } catch (e) {
-      if (e.message === 'ABORTED' || !stillValid()) { requesting = false; return; }
-      errors.push(`HTML:${e.message}`);
-    }
-
-    try {
-      const val = await fetchViaHiddenIframe(requestAccount);
-      if (!stillValid()) { requesting = false; nextFetch = 0; return; }
-      return finish(val, '');
-    } catch (e) {
-      if (e.message === 'ABORTED' || !stillValid()) { requesting = false; return; }
-      errors.push(`Iframe:${e.message}`);
-    }
-
-    finish(null, `所有通道均失败（${errors[0]}）`);
+    finish(null, `所有通道均失败（${errors[0] || '未知错误'}）`);
   }
 
   function observeAccount() {
@@ -1361,81 +634,29 @@
     listeners = ['quota', 'error'].map(name => GM_addValueChangeListener(key(name), () => renderQuota()));
   }
 
-  function schedule() {
-    if (mountTimer) return;
-    mountTimer = setTimeout(() => { mountTimer = 0; place(); }, 120);
+  function checkAccountChange() {
+    const cur = prefix();
+    if (account === cur) return false;
+    generation++;
+    activeAbort?.();
+    activeAbort = null;
+    account = cur;
+    lastLaunch = 0;
+    nextFetch = 0;
+    failures = 0;
+    requesting = false;
+    observeAccount();
+    renderQuota();
+    return true;
   }
 
-  new MutationObserver(records => {
-    updatePickerHints();
-    if (records.every(r => r.target === host || host?.contains(r.target))) return;
-    if (!busy) renderLevels();
-    schedule();
-  }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label', 'aria-checked', 'aria-expanded', 'aria-controls', 'data-visible'] });
-
-  const markUserModelAction = target => {
-    const menu = rootMenu();
-    if (!menu || !menu.contains(target)) return;
-    const trigger = thinkTrigger();
-    const linked = trigger ? document.getElementById(trigger.getAttribute('aria-controls') || '') : null;
-    if (target !== trigger && !trigger?.contains(target) && !linked?.contains(target)) {
-      pendingModelSaveUntil = Date.now() + 3000;
-    }
-  };
-
-  document.addEventListener('click', e => {
-    if (!e.isTrusted || busy) return;
-    markUserModelAction(e.target);
-  }, true);
-
-  document.addEventListener('pointerover', e => {
-    const button = picker();
-    if (!e.isTrusted || busy || !button || !(e.target === button || button.contains(e.target))) return;
-    suppressPickerHint = false;
-    updatePickerHints();
-  }, true);
-
-  document.addEventListener('keydown', e => {
-    if (!e.isTrusted || busy) return;
-    if (['Enter', ' '].includes(e.key)) markUserModelAction(e.target);
-    if (['Tab', 'Enter', ' '].includes(e.key)) {
-      suppressPickerHint = false;
-      updatePickerHints();
-    }
-  }, true);
-
-  function registerMenus() {
-    if (typeof GM_registerMenuCommand !== 'function') return;
-    if (typeof GM_unregisterMenuCommand === 'function') {
-      for (const id of menuCmdIds) { try { GM_unregisterMenuCommand(id); } catch {} }
-    }
-    menuCmdIds = [];
-    const canRefreshMenu = typeof GM_unregisterMenuCommand === 'function';
-    const add = (label, fn) => {
-      const id = GM_registerMenuCommand(label, () => { fn(); if (canRefreshMenu) registerMenus(); });
-      if (id !== undefined && id !== null) menuCmdIds.push(id);
-    };
-    add('立即刷新用量', () => { nextFetch = 0; refreshQuota(true); });
-    add(`思考等级快捷按钮：${getCfg('showLevels', true) ? '开' : '关'}（点击切换）`, () => {
-      setCfg('showLevels', !getCfg('showLevels', true));
-      signature = '';
-      place();
-    });
-    add(`自动恢复模型/思考等级：${getCfg('autoRestore', true) ? '开' : '关'}（点击切换）`, () => {
-      setCfg('autoRestore', !getCfg('autoRestore', true));
-    });
-    add(`用量刷新间隔：${Math.round(refreshPeriod() / 1000)} 秒（点击切换）`, () => {
-      const cur = Math.round(refreshPeriod() / 1000);
-      const nextSec = INTERVAL_OPTIONS[(INTERVAL_OPTIONS.indexOf(cur) + 1) % INTERVAL_OPTIONS.length];
-      setCfg('intervalSec', nextSec);
-      nextFetch = 0;
-      refreshQuota(true);
-    });
+  function schedule() {
+    if (mountTimer) return;
+    mountTimer = setTimeout(() => { mountTimer = 0; positionPanel(); }, 120);
   }
 
   function schedulePostSendRefresh() {
     sendRefreshTimers.forEach(clearTimeout);
-    // 避开 refreshQuota 的 5 秒最小间隔限制，并覆盖流式响应落账时间
     sendRefreshTimers = [6000, 16000].map(ms => setTimeout(() => {
       if (!document.hidden) refreshQuota(true);
     }, ms));
@@ -1448,30 +669,33 @@
     return btn.matches('.send-button, [data-test-id="send-button"]') || /^(发送|傳送|Send|Send message)$/i.test(label);
   }
 
-  observeAccount();
-  registerMenus();
-  place();
-  refreshQuota();
-
-  setInterval(() => {
-    if (checkAccountChange()) schedule();
-    if (!document.hidden) {
+  function registerMenus() {
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    if (typeof GM_unregisterMenuCommand === 'function') {
+      for (const id of menuCmdIds) { try { GM_unregisterMenuCommand(id); } catch {} }
+    }
+    menuCmdIds = [];
+    const canRefreshMenu = typeof GM_unregisterMenuCommand === 'function';
+    const add = (label, fn) => {
+      const id = GM_registerMenuCommand(label, () => { fn(); if (canRefreshMenu) registerMenus(); });
+      if (id !== undefined && id !== null) menuCmdIds.push(id);
+    };
+    add('立即刷新用量', () => { lastLaunch = 0; nextFetch = 0; refreshQuota(true); });
+    add(`悬浮额度面板：${getCfg('visible', true) ? '显示' : '隐藏'}（点击切换）`, () => {
+      setCfg('visible', !getCfg('visible', true));
       positionPanel();
-      refreshQuota();
-      renderQuota();
-    }
-  }, 5000);
-
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      schedule();
+      if (getCfg('visible', true)) { nextFetch = 0; refreshQuota(true); }
+    });
+    add(`用量刷新间隔：${Math.round(refreshPeriod() / 1000)} 秒（点击切换）`, () => {
+      const cur = Math.round(refreshPeriod() / 1000);
+      const nextSec = PERIOD_OPTIONS[(PERIOD_OPTIONS.indexOf(cur) + 1) % PERIOD_OPTIONS.length];
+      setCfg('intervalSec', nextSec);
+      nextFetch = 0;
       refreshQuota(true);
-    }
-  });
+    });
+  }
 
-  window.addEventListener('resize', schedule);
-  window.addEventListener('resize', positionPanel);
-  window.addEventListener('scroll', positionPanel, { capture: true, passive: true });
+  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
 
   document.addEventListener('keydown', e => {
     if (!e.isTrusted || e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
@@ -1485,21 +709,47 @@
     if (e.isTrusted && isSendButton(e.target)) schedulePostSendRefresh();
   }, true);
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      schedule();
+      refreshQuota(true);
+    }
+  });
+
+  window.addEventListener('resize', positionPanel);
+  window.addEventListener('scroll', positionPanel, { capture: true, passive: true });
+
   window.addEventListener('pagehide', () => {
-    controller.abort();
+    generation++;
     activeAbort?.();
+    activeAbort = null;
+    requesting = false;
     sendRefreshTimers.forEach(clearTimeout);
   });
 
-  // 从 bfcache 恢复时 controller 已被中止，需要重建并恢复监听与同步
   window.addEventListener('pageshow', e => {
     if (!e.persisted) return;
-    controller = new AbortController();
     lastLaunch = 0;
     nextFetch = 0;
-    signature = '';
+    requesting = false;
     observeAccount();
     schedule();
     refreshQuota(true);
   });
+
+  setInterval(() => {
+    if (checkAccountChange()) schedule();
+    if (!document.hidden) {
+      positionPanel();
+      refreshQuota();
+      renderQuota();
+    }
+  }, 5000);
+
+  panel();
+  observeAccount();
+  registerMenus();
+  positionPanel();
+  refreshQuota();
+  renderQuota();
 })();
