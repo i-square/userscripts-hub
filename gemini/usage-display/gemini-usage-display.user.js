@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 实时用量与模型记忆
 // @namespace    https://github.com/i-square/userscripts-hub
-// @version      0.1.0
+// @version      0.1.1
 // @author       https://github.com/i-square
 // @description  在 Gemini 网页显示 5h/7d 实时用量进度条，支持模型与思考等级记忆切换、多通道自动降级取数与手动刷新
 // @license      MIT
@@ -283,9 +283,11 @@
 
   if (document.getElementById('gq2-host')) return;
 
-  let anchor, host, shadow, levelBox, status, quotaBox, quotaHost, composer, refreshBtn;
+  let anchor, host, shadow, levelBox, status, quotaBox, refreshBtn;
   let quotaCards = [];
-  let composerStyle;
+  let panelObserver, observedBox = null;
+  const RING_R = 18;
+  const RING_C = +(2 * Math.PI * RING_R).toFixed(3);
   let busy = false, signature = '', mountTimer, lastLaunch = 0;
   let activeAbort = null, requesting = false, nextFetch = 0, failures = 0;
   let account = prefix(), listeners = [];
@@ -338,51 +340,49 @@
   function panel() {
     host = document.createElement('div');
     host.id = 'gq2-host';
-    host.style.cssText = 'display:block;position:relative;box-sizing:border-box;max-width:100%;min-width:0;flex-shrink:0;';
     shadow = host.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
     style.textContent = `
-      :host {font:13px/1.4 "Google Sans",Arial,sans-serif;color:var(--gem-sys-color--on-surface,#444746);color-scheme:light dark}
-      .wrap {display:flex;flex-direction:column;align-items:center;gap:0;padding:0;box-sizing:border-box;max-width:100%}
-      .levels {display:inline-flex;align-items:center;flex-wrap:nowrap;gap:0;padding:2px;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:9px;background:color-mix(in srgb,currentColor 4%,transparent);box-sizing:border-box;min-height:30px}
+      :host {display:block;position:fixed;left:0;top:0;margin:0;padding:0;width:max-content;z-index:45;font:13px/1.4 "Google Sans",Roboto,Arial,sans-serif;color:var(--gem-sys-color--on-surface,#444746);color-scheme:light dark;pointer-events:auto}
+      :host([hidden]) {display:none}
+      .card {display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:8px 10px;box-sizing:border-box;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:14px;background:var(--gem-sys-color--surface,#fff);box-shadow:0 4px 16px rgba(0,0,0,.08),0 1px 3px rgba(0,0,0,.06)}
+      .levels {display:flex;align-items:center;justify-content:center;flex-wrap:nowrap;gap:0;padding:2px;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:10px;background:color-mix(in srgb,currentColor 4%,transparent);box-sizing:border-box}
       .caption {display:none}
-      button {appearance:none;font:inherit;color:inherit;border:0;background:transparent;border-radius:6px;padding:0 9px;min-width:32px;height:24px;cursor:pointer;line-height:24px;white-space:nowrap;box-sizing:border-box}
+      button {appearance:none;font:inherit;color:inherit;border:0;background:transparent;border-radius:7px;padding:0 8px;min-width:28px;height:24px;cursor:pointer;line-height:24px;white-space:nowrap;box-sizing:border-box}
       button:hover {background:color-mix(in srgb,currentColor 8%,transparent)}
       button:focus-visible {outline:2px solid #4285f4;outline-offset:1px}
-      button[aria-pressed="true"] {font-weight:600;background:color-mix(in srgb,currentColor 12%,transparent);box-shadow:0 1px 2px #0001}
+      button[aria-pressed="true"] {font-weight:600;background:color-mix(in srgb,currentColor 13%,transparent);box-shadow:0 1px 2px #0001}
       button:disabled {opacity:.45;cursor:wait}
-      .footer {display:flex;flex-direction:column;align-items:flex-end;box-sizing:border-box;padding:2px 12px 0;gap:0;min-height:24px}
-      .quota {display:inline-flex;align-items:center;gap:5px;height:22px;max-width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}
-      .quota .quota-card {display:inline-flex;align-items:center;flex-direction:row;gap:7px;height:20px;min-height:0;min-width:0;width:auto;padding:0;border:0;border-radius:0;background:none;text-align:left;line-height:20px;--bar-color:#67a76f}
-      .quota .quota-card:hover {background:none}
-      .quota .quota-card[data-period="weekly"] {margin-left:5px;padding-left:10px;border-left:1px solid color-mix(in srgb,currentColor 22%,transparent)}
+      .quota {display:flex;align-items:center;justify-content:center;gap:8px;font-variant-numeric:tabular-nums;white-space:nowrap}
+      .quota .quota-card {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:2px 4px;border-radius:8px;min-width:0;height:auto;line-height:1.2;--bar-color:#67a76f;background:transparent}
+      .quota .quota-card:hover {background:color-mix(in srgb,currentColor 6%,transparent)}
       .quota .quota-card[data-state="warning"] {--bar-color:#b66c0d}
       .quota .quota-card[data-state="critical"] {--bar-color:#cb5058}
-      .quota-heading {display:contents}
-      .quota-label {order:1;font-size:13px;font-weight:400;opacity:.65}
-      .quota-value {order:3;font-size:13px;font-weight:500;color:var(--bar-color);flex-shrink:0}
-      .quota-track {order:2;display:block;width:36px;flex:0 0 36px;height:2px;border-radius:2px;overflow:hidden;background:color-mix(in srgb,currentColor 22%,transparent)}
-      .quota-fill {display:block;height:100%;width:0;border-radius:inherit;background:var(--bar-color);transition:width .3s ease}
-      .quota .quota-card[data-state="pending"] .quota-value {opacity:.55;color:inherit}
-      .quota .quota-refresh {order:4;padding:0 4px;min-width:22px;width:22px;height:20px;line-height:20px;font-size:14px;opacity:.6;margin-left:2px}
+      .quota .quota-card[data-stale="true"] {opacity:.55}
+      .ring-box {position:relative;width:44px;height:44px;display:block}
+      .ring-svg {width:44px;height:44px;display:block}
+      .ring-track {fill:none;stroke:color-mix(in srgb,currentColor 14%,transparent);stroke-width:4}
+      .ring-fill {fill:none;stroke:var(--bar-color);stroke-width:4;stroke-linecap:round;transform:rotate(-90deg);transform-origin:22px 22px;transition:stroke-dashoffset .3s ease}
+      .quota-value {position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;color:var(--bar-color);letter-spacing:-.2px}
+      .quota .quota-card[data-state="pending"] .quota-value {color:inherit;opacity:.55;font-weight:400}
+      .quota-label {font-size:10px;line-height:12px;opacity:.65}
+      .quota .quota-refresh {padding:0;margin-left:0;min-width:24px;width:24px;height:24px;font-size:15px;opacity:.55}
       .quota .quota-refresh:hover {opacity:1}
       .quota .quota-refresh.busy {animation:gq2-spin 1.2s linear infinite;pointer-events:none}
       @keyframes gq2-spin {from {transform:rotate(0deg)} to {transform:rotate(360deg)}}
-      @media(prefers-reduced-motion:reduce) {.quota .quota-refresh.busy {animation:none}}
-      .status {font-size:11px;max-width:100%;opacity:.8;line-height:16px}
+      .status {font-size:11px;max-width:180px;line-height:15px;white-space:normal;word-break:break-word;color:var(--gem-sys-color--error,#b3261e);text-align:center}
       .status:empty {display:none}
-      .stale {color:var(--gem-sys-color--error,#b3261e)}
       @media(prefers-color-scheme:dark) {
         :host {color:var(--gem-sys-color--on-surface,#c4c7c5)}
+        .card {background:var(--gem-sys-color--surface,#1e1f20);box-shadow:0 4px 16px rgba(0,0,0,.32),0 1px 3px rgba(0,0,0,.24)}
         .quota .quota-card {--bar-color:#80c58a}
         .quota .quota-card[data-state="warning"] {--bar-color:#f1bd68}
         .quota .quota-card[data-state="critical"] {--bar-color:#f28b82}
       }
-      @media(max-width:440px) {.quota {gap:4px}.quota .quota-card {gap:5px}.quota-track {width:28px;flex-basis:28px}.quota .quota-card[data-period="weekly"] {padding-left:7px;margin-left:2px}.footer {padding-left:8px;padding-right:8px}}
-      @media(prefers-reduced-motion:reduce) {.quota-fill {transition:none}}
+      @media(prefers-reduced-motion:reduce) {.ring-fill {transition:none}.quota .quota-refresh.busy {animation:none}}
     `;
     const wrap = document.createElement('div');
-    wrap.className = 'wrap';
+    wrap.className = 'card';
     levelBox = document.createElement('div');
     levelBox.className = 'levels';
     levelBox.setAttribute('role', 'group');
@@ -390,32 +390,45 @@
 
     const q = document.createElement('div');
     q.className = 'quota';
+    const NS = 'http://www.w3.org/2000/svg';
     quotaCards = [['current', '当前周期'], ['weekly', '本周']].map(([period, name]) => {
       const button = makeButton('', () => window.open(url(), '_blank', 'noopener'), '在新标签页查看官方用量详情');
       button.className = 'quota-card';
       button.dataset.period = period;
       button.dataset.state = 'pending';
-      const heading = document.createElement('span');
-      heading.className = 'quota-heading';
-      const caption = document.createElement('span');
-      caption.className = 'quota-label';
-      caption.textContent = period === 'current' ? '5h' : '7d';
+      const ringBox = document.createElement('span');
+      ringBox.className = 'ring-box';
+      ringBox.setAttribute('role', 'progressbar');
+      ringBox.setAttribute('aria-label', `${name}已用额度`);
+      ringBox.setAttribute('aria-valuemin', '0');
+      ringBox.setAttribute('aria-valuemax', '100');
+      ringBox.setAttribute('aria-valuetext', '正在同步');
+      const svg = document.createElementNS(NS, 'svg');
+      svg.setAttribute('viewBox', '0 0 44 44');
+      svg.setAttribute('class', 'ring-svg');
+      svg.setAttribute('aria-hidden', 'true');
+      const track = document.createElementNS(NS, 'circle');
+      track.setAttribute('class', 'ring-track');
+      track.setAttribute('cx', '22');
+      track.setAttribute('cy', '22');
+      track.setAttribute('r', String(RING_R));
+      const fill = document.createElementNS(NS, 'circle');
+      fill.setAttribute('class', 'ring-fill');
+      fill.setAttribute('cx', '22');
+      fill.setAttribute('cy', '22');
+      fill.setAttribute('r', String(RING_R));
+      fill.setAttribute('stroke-dasharray', String(RING_C));
+      fill.setAttribute('stroke-dashoffset', String(RING_C));
       const value = document.createElement('span');
       value.className = 'quota-value';
       value.textContent = '—';
-      heading.append(caption, value);
-      const track = document.createElement('span');
-      track.className = 'quota-track';
-      track.setAttribute('role', 'progressbar');
-      track.setAttribute('aria-label', `${name}已用额度`);
-      track.setAttribute('aria-valuemin', '0');
-      track.setAttribute('aria-valuemax', '100');
-      track.setAttribute('aria-valuetext', '正在同步');
-      const fill = document.createElement('span');
-      fill.className = 'quota-fill';
-      track.append(fill);
-      button.append(heading, track);
-      return { period, name, button, value, track, fill };
+      svg.append(track, fill);
+      ringBox.append(svg, value);
+      const label = document.createElement('span');
+      label.className = 'quota-label';
+      label.textContent = period === 'current' ? '5h' : '7d';
+      button.append(ringBox, label);
+      return { period, name, button, value, track: ringBox, fill };
     });
     quotaBox = q;
     quotaCards.forEach(card => q.append(card.button));
@@ -426,80 +439,52 @@
     status = document.createElement('div');
     status.className = 'status';
     status.setAttribute('role', 'status');
-    wrap.append(levelBox);
+    wrap.append(levelBox, q, status);
     shadow.append(style, wrap);
-
-    quotaHost = document.createElement('div');
-    quotaHost.id = 'gq2-quota-host';
-    quotaHost.style.cssText = 'display:block;position:relative;box-sizing:border-box;width:100%;min-width:0;flex-shrink:0;';
-    const quotaShadow = quotaHost.attachShadow({ mode: 'open' });
-    const footer = document.createElement('div');
-    footer.className = 'footer';
-    footer.append(q, status);
-    quotaShadow.append(style.cloneNode(true), footer);
 
     host.addEventListener('click', e => e.stopPropagation());
     host.addEventListener('pointerdown', e => e.stopPropagation());
-    quotaHost.addEventListener('click', e => e.stopPropagation());
-    quotaHost.addEventListener('pointerdown', e => e.stopPropagation());
-  }
-
-  function restoreComposer() {
-    if (!composer) return;
-    composer.style.paddingBottom = composerStyle.paddingBottom;
-    composer.style.minHeight = composerStyle.minHeight;
-    composer = null;
-  }
-
-  let wideBox, wideButton, wideObserver, oldPadding, oldPriority;
-  function releaseWide() {
-    wideObserver?.disconnect();
-    if (wideBox) {
-      if (oldPadding) wideBox.style.setProperty('padding-bottom', oldPadding, oldPriority);
-      else wideBox.style.removeProperty('padding-bottom');
+    if (typeof ResizeObserver === 'function') {
+      panelObserver = new ResizeObserver(() => positionPanel());
+      panelObserver.observe(host);
     }
-    wideBox = wideButton = null;
   }
 
-  function alignWide() {
-    if (!wideBox || !wideButton?.isConnected || host.parentElement !== wideBox) return;
-    const box = wideBox.getBoundingClientRect(), button = wideButton.getBoundingClientRect();
-    const half = host.getBoundingClientRect().width / 2;
-    const inset = Math.min(32, Math.max(0, box.width / 2 - half));
-    const center = clamp(button.left + button.width / 2 - box.left,
-      inset + half, box.width - inset - half);
-    const left = Math.round(center - wideBox.clientLeft) + 'px';
-    if (host.style.left !== left) host.style.left = left;
+  function composerBox(anchorEl) {
+    const textbox = all('[role="textbox"][contenteditable="true"],textarea').find(shown) || $('[role="textbox"],textarea');
+    const field = textbox?.closest('.text-input-field') || textbox || anchorEl;
+    const form = textbox?.closest('form') || anchorEl?.closest('form');
+    const area = field?.closest('input-area-v2') || field?.closest('fieldset');
+    const outer = form || area || field;
+    const r = outer?.getBoundingClientRect();
+    if (r && r.width >= 240 && r.height <= 360) return outer;
+    const ar = area?.getBoundingClientRect();
+    if (ar && ar.width >= 200) return area;
+    return field;
   }
 
-  function mountWide(form, button) {
-    // 绝对定位不参与网格排版，底部单独预留一行。用量始终留在表单外。
-    let box = button.parentElement;
-    while (box && box !== form && getComputedStyle(box).display !== 'grid') box = box.parentElement;
-    if (!box) box = form;
-    if (quotaHost.previousElementSibling !== form) form.after(quotaHost);
-    if (levelBox.hidden) {
-      releaseWide();
-      if (host.parentElement) host.remove();
-      return;
+  function positionPanel() {
+    if (!host?.isConnected || host.hidden || !shown(anchor)) { if (host) host.style.display = 'none'; return; }
+    const box = composerBox(anchor);
+    if (!box || !box.isConnected || !shown(box)) { host.style.display = 'none'; return; }
+    const rect = box.getBoundingClientRect();
+    if (!rect.width || rect.bottom < 0 || rect.top > window.innerHeight) { host.style.display = 'none'; return; }
+    const pr = host.getBoundingClientRect();
+    const pw = pr.width || 160, ph = pr.height || 110;
+    const gap = 14;
+    const maxLeft = window.innerWidth - pw - 10;
+    if (maxLeft < rect.right + 4) { host.style.display = 'none'; return; }
+    const left = Math.min(Math.round(rect.right + gap), Math.round(maxLeft));
+    const top = Math.round(clamp(rect.top + (rect.height - ph) / 2, 8, Math.max(8, window.innerHeight - ph - 8)));
+    host.style.display = 'block';
+    if (host.style.left !== `${left}px`) host.style.left = `${left}px`;
+    if (host.style.top !== `${top}px`) host.style.top = `${top}px`;
+
+    if (typeof ResizeObserver === 'function' && observedBox !== box) {
+      if (observedBox) panelObserver.unobserve(observedBox);
+      panelObserver.observe(box);
+      observedBox = box;
     }
-    if (wideBox !== box || wideButton !== button) {
-      releaseWide();
-      wideBox = box;
-      wideButton = button;
-      oldPadding = box.style.getPropertyValue('padding-bottom');
-      oldPriority = box.style.getPropertyPriority('padding-bottom');
-      const pad = parseFloat(getComputedStyle(box).paddingBottom) || 0;
-      box.style.setProperty('padding-bottom', (pad + 32) + 'px', 'important');
-      host.dataset.place = 'wide';
-      host.style.cssText = 'display:block;position:absolute;grid-area:auto;bottom:8px;left:50%;transform:translateX(-50%);width:max-content;max-width:100%;box-sizing:border-box;z-index:2;pointer-events:auto;';
-      if (typeof ResizeObserver === 'function') {
-        wideObserver ??= new ResizeObserver(alignWide);
-        for (const el of [box, button, host]) wideObserver.observe(el);
-      }
-    }
-    if (host.parentElement !== box) box.append(host);
-    alignWide();
   }
 
   function checkAccountChange() {
@@ -521,95 +506,12 @@
     checkAccountChange();
     const next = picker();
     if (!next) {
-      releaseWide();
-      if (host) {
-        host.style.display = 'none';
-        quotaHost.style.display = 'none';
-        restoreComposer();
-      }
+      if (host) host.style.display = 'none';
       return;
     }
     if (!host) panel();
     host.hidden = false;
-    host.style.display = 'block';
-    quotaHost.style.display = 'block';
-    const inputField = next.closest('.text-input-field');
-    const header = next.closest('header');
-    const pickerForm = next.closest('form');
-    const form = pickerForm || (all('form [role="textbox"][contenteditable="true"]').find(shown) ||
-      all('form [role="textbox"], form [contenteditable="true"], form textarea').find(shown))?.closest('form');
-    // 桌面版选择器在输入表单内，窄屏版则在顶栏。
-    const modern = !!(pickerForm || header) && !inputField;
-    if (host.dataset.place === 'wide' && (!pickerForm || inputField)) {
-      releaseWide();
-      host.style.cssText = 'display:block;position:relative;box-sizing:border-box;max-width:100%;min-width:0;flex-shrink:0;';
-      quotaHost.style.cssText = 'display:block;position:relative;box-sizing:border-box;width:100%;min-width:0;flex-shrink:0;';
-    }
-    if (modern && pickerForm) {
-      restoreComposer();
-    } else if (modern) {
-      restoreComposer();
-      // 固定顶栏不占文档流，控件必须置于顶栏内部或输入表单旁。
-      let group = next;
-      while (group.parentElement !== header) group = group.parentElement;
-      const compact = form && header.getBoundingClientRect().width < 540;
-      const placeName = compact ? 'form' : 'header';
-      if (host.dataset.place !== placeName) {
-        host.dataset.place = placeName;
-        host.style.cssText = 'display:block;position:relative;box-sizing:border-box;min-width:0;max-width:100%;flex-shrink:0;' +
-          (compact ? 'width:100%;margin-top:4px;' : 'width:max-content;margin-inline-start:8px;align-self:center;');
-      }
-      if (compact) {
-        if (host.previousElementSibling !== form) form.after(host);
-      } else if (group !== next && getComputedStyle(group).display === 'flex') {
-        if (host.parentElement !== group) group.append(host);
-      } else if (host.previousElementSibling !== group) group.after(host);
-      const target = compact ? host : form;
-      if (target && quotaHost.previousElementSibling !== target) target.after(quotaHost);
-      if (!target) quotaHost.style.display = 'none';
-    } else if (inputField) {
-      if (composer !== inputField) {
-        restoreComposer();
-        composer = inputField;
-        composerStyle = { paddingBottom: composer.style.paddingBottom, minHeight: composer.style.minHeight };
-        const computed = getComputedStyle(composer), height = composer.getBoundingClientRect().height;
-        composer.style.paddingBottom = `${parseFloat(computed.paddingBottom) + 30}px`;
-        if (computed.boxSizing === 'border-box') composer.style.minHeight = `${height + 30}px`;
-      }
-      const target = next.closest('.pill-ui-logo-container') || next.parentElement;
-      if (host.parentElement !== target) target.append(host);
-      host.dataset.place = 'composer';
-      host.style.position = 'absolute';
-      host.style.top = '100%';
-      host.style.left = '0';
-      host.style.width = '100%';
-      host.style.marginLeft = '';
-      host.style.paddingLeft = '';
-    } else {
-      restoreComposer();
-      const textbox = $('[role="textbox"],textarea,[contenteditable="true"]');
-      let branch = next.closest('bard-mode-switcher') || next.parentElement;
-      while (branch.parentElement && branch.parentElement !== document.body && branch.parentElement.tagName !== 'MAIN' && !branch.parentElement.contains(textbox)) branch = branch.parentElement;
-      if (!host.isConnected || host.previousElementSibling !== branch) branch.after(host);
-      host.dataset.place = 'top';
-      host.style.position = 'relative';
-      host.style.top = '';
-      host.style.left = '';
-      host.style.paddingLeft = '';
-      host.style.marginLeft = '0';
-      host.style.width = `${next.getBoundingClientRect().width}px`;
-      const offset = next.getBoundingClientRect().left - host.getBoundingClientRect().left;
-      host.style.marginLeft = `${Math.max(0, offset)}px`;
-    }
-    if (!modern) {
-      host.style.marginInlineStart = '';
-      host.style.marginTop = '';
-      host.style.alignSelf = '';
-      const field = inputField || $('[role="textbox"],textarea,[contenteditable="true"]')?.closest('.text-input-field');
-      const inputArea = field?.closest('input-area-v2') || field?.closest('fieldset');
-      const quotaTarget = inputArea || host;
-      if (quotaHost.previousElementSibling !== quotaTarget) quotaTarget.after(quotaHost);
-    }
+    if (host.parentNode !== document.body) document.body.appendChild(host);
 
     if (anchor !== next) signature = '';
     anchor = next;
@@ -624,8 +526,7 @@
       renderPassiveLevels();
       maybeRestoreSavedState();
     }
-    if (modern && pickerForm) mountWide(pickerForm, next);
-    if (levelBox.hidden) host.style.display = 'none';
+    positionPanel();
     renderQuota();
   }
 
@@ -1030,7 +931,7 @@
       card.button.dataset.state = !valid ? 'pending' : used >= 95 ? 'critical' : used >= 80 ? 'warning' : 'normal';
       card.value.textContent = valid ? `${used}%` : '—';
       card.button.dataset.stale = String(!!(stale || error || timeout));
-      card.fill.style.width = valid ? `${used}%` : '0%';
+      card.fill.style.strokeDashoffset = String(valid ? +(RING_C * (1 - used / 100)).toFixed(3) : RING_C);
       if (valid) card.track.setAttribute('aria-valuenow', String(used));
       else card.track.removeAttribute('aria-valuenow');
       card.track.setAttribute('aria-valuetext', valid ? `已用 ${used}%，剩余 ${Math.round((100 - used) * 100) / 100}%${stale || error ? '，旧数据' : ''}` : '尚未同步');
@@ -1555,6 +1456,7 @@
   setInterval(() => {
     if (checkAccountChange()) schedule();
     if (!document.hidden) {
+      positionPanel();
       refreshQuota();
       renderQuota();
     }
@@ -1568,6 +1470,8 @@
   });
 
   window.addEventListener('resize', schedule);
+  window.addEventListener('resize', positionPanel);
+  window.addEventListener('scroll', positionPanel, { capture: true, passive: true });
 
   document.addEventListener('keydown', e => {
     if (!e.isTrusted || e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
