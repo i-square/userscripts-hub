@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 实时用量与模型记忆
 // @namespace    https://github.com/i-square/userscripts-hub
-// @version      0.2.0
+// @version      0.2.1
 // @author       https://github.com/i-square
 // @description  在 Gemini 输入框右侧悬浮显示 5h/7d 实时用量圆环，支持多通道自动降级取数、手动刷新与刷新间隔配置
 // @license      MIT
@@ -58,7 +58,7 @@
   let panelObserver, observedBox = null;
   let account = prefix(), listeners = [];
   let activeAbort = null, requesting = false, nextFetch = 0, lastLaunch = 0, failures = 0, generation = 0;
-  let mountTimer = 0, sendRefreshTimers = [], menuCmdIds = [];
+  let mountTimer = 0, sendRefreshTimers = [], menuCmdIds = [], lastResetRefetch = 0;
   const usageTokenCacheMap = new Map();
 
   function makeButton(name, fn, title = '') {
@@ -94,7 +94,8 @@
       .ring-fill {fill:none;stroke:var(--bar-color);stroke-width:4;stroke-linecap:round;transform:rotate(-90deg);transform-origin:22px 22px;transition:stroke-dashoffset .3s ease}
       .quota-value {position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;color:var(--bar-color);letter-spacing:-.2px}
       .quota .quota-card[data-state="pending"] .quota-value {color:inherit;opacity:.55;font-weight:400}
-      .quota-label {font-size:10px;line-height:12px;opacity:.65}
+      .quota-sub {display:inline-flex;align-items:center;gap:2px;height:12px;font-size:10px;line-height:12px;opacity:.72}
+      .clock-icon {width:10px;height:10px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round}
       .quota-refresh {padding:0;min-width:24px;width:24px;height:24px;font-size:15px;opacity:.55}
       .quota-refresh:hover {opacity:1}
       .quota-refresh.busy {animation:gq2-spin 1.2s linear infinite;pointer-events:none}
@@ -122,7 +123,7 @@
       const ringBox = document.createElement('span');
       ringBox.className = 'ring-box';
       ringBox.setAttribute('role', 'progressbar');
-      ringBox.setAttribute('aria-label', `${name}已用额度`);
+      ringBox.setAttribute('aria-label', `${name}剩余额度`);
       ringBox.setAttribute('aria-valuemin', '0');
       ringBox.setAttribute('aria-valuemax', '100');
       ringBox.setAttribute('aria-valuetext', '正在同步');
@@ -147,11 +148,24 @@
       value.textContent = '—';
       svg.append(track, fill);
       ringBox.append(svg, value);
-      const label = document.createElement('span');
-      label.className = 'quota-label';
-      label.textContent = period === 'current' ? '5h' : '7d';
-      button.append(ringBox, label);
-      return { period, name, button, value, track: ringBox, fill };
+      const sub = document.createElement('span');
+      sub.className = 'quota-sub';
+      const clock = document.createElementNS(NS, 'svg');
+      clock.setAttribute('viewBox', '0 0 12 12');
+      clock.setAttribute('class', 'clock-icon');
+      clock.setAttribute('aria-hidden', 'true');
+      const clockFace = document.createElementNS(NS, 'circle');
+      clockFace.setAttribute('cx', '6');
+      clockFace.setAttribute('cy', '6');
+      clockFace.setAttribute('r', '4.6');
+      const clockHand = document.createElementNS(NS, 'path');
+      clockHand.setAttribute('d', 'M6 3.3V6l1.8 1.1');
+      clock.append(clockFace, clockHand);
+      const subText = document.createElement('span');
+      subText.textContent = period === 'current' ? '5h' : '7d';
+      sub.append(clock, subText);
+      button.append(ringBox, sub);
+      return { period, name, windowLabel: period === 'current' ? '5h' : '7d', button, value, track: ringBox, fill, subText };
     });
     quotaCards.forEach(card => quotaBox.append(card.button));
     refreshBtn = makeButton('↻', () => refreshQuota(true), '立即刷新用量');
@@ -206,6 +220,16 @@
     }
   }
 
+  function formatCountdown(resetsAt) {
+    const ms = resetsAt - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0) return { compact: '重置中', full: '即将重置' };
+    const totalMin = Math.max(1, Math.ceil(ms / 60000));
+    const d = Math.floor(totalMin / 1440), h = Math.floor((totalMin % 1440) / 60), m = totalMin % 60;
+    if (d > 0) return { compact: h ? `${d}d${h}h` : `${d}d`, full: `${d}天${h ? h + '小时' : ''}` };
+    if (h > 0) return { compact: `${h}h${m}m`, full: `${h}小时${m ? m + '分' : ''}` };
+    return { compact: `${m}m`, full: `${m}分钟` };
+  }
+
   function renderQuota() {
     if (!quotaBox) return;
     const q = GM_getValue(key('quota'), null), error = GM_getValue(key('error'), '');
@@ -215,15 +239,31 @@
     for (const card of quotaCards) {
       const info = q?.[card.period], used = info?.used;
       const valid = typeof used === 'number' && Number.isFinite(used) && used >= 0 && used <= 100;
-      card.button.dataset.state = !valid ? 'pending' : used >= 95 ? 'critical' : used >= 80 ? 'warning' : 'normal';
-      card.value.textContent = valid ? `${used}%` : '—';
+      const remaining = valid ? Math.round((100 - used) * 100) / 100 : 0;
+      const resetsAt = Number(info?.resetsAt);
+      let countdownText = '', cdLine = '';
+      if (valid && Number.isFinite(resetsAt) && resetsAt > 0) {
+        const cd = formatCountdown(resetsAt);
+        countdownText = cd.compact;
+        cdLine = `\n距重置：${cd.full}${info.reset ? `（${info.reset.replace(/^重置时间：/, '')}）` : ''}`;
+        if (resetsAt <= Date.now() && Date.now() - lastResetRefetch > 60_000) {
+          lastResetRefetch = Date.now();
+          setTimeout(() => { nextFetch = 0; refreshQuota(true); }, 3000);
+        }
+      } else {
+        countdownText = card.windowLabel;
+        if (info?.reset) cdLine = `\n${info.reset}`;
+      }
+      card.subText.textContent = countdownText;
+      card.button.dataset.state = !valid ? 'pending' : remaining <= 5 ? 'critical' : remaining <= 20 ? 'warning' : 'normal';
+      card.value.textContent = valid ? `${remaining}%` : '—';
       card.button.dataset.stale = String(!!(stale || error || timeout));
-      card.fill.style.strokeDashoffset = String(valid ? +(RING_C * (1 - used / 100)).toFixed(3) : RING_C);
-      if (valid) card.track.setAttribute('aria-valuenow', String(used));
+      card.fill.style.strokeDashoffset = String(valid ? +(RING_C * (1 - remaining / 100)).toFixed(3) : RING_C);
+      if (valid) card.track.setAttribute('aria-valuenow', String(remaining));
       else card.track.removeAttribute('aria-valuenow');
-      card.track.setAttribute('aria-valuetext', valid ? `已用 ${used}%，剩余 ${Math.round((100 - used) * 100) / 100}%${stale || error ? '，旧数据' : ''}` : '尚未同步');
+      card.track.setAttribute('aria-valuetext', valid ? `剩余 ${remaining}%，已用 ${used}%${stale || error ? '，旧数据' : ''}` : '尚未同步');
       card.button.title = valid
-        ? `${card.name}：已用 ${used}% / 剩余 ${Math.round((100 - used) * 100) / 100}%${info.reset ? `\n${info.reset}` : ''}\n读取时间：${new Date(q.time).toLocaleTimeString()}${srcText}\n${stale || error ? '当前显示缓存值，尚未同步到最新额度。\n' : ''}${error || `每${Math.round(refreshPeriod() / 1000)}秒同步，点击在新标签页查看官方用量页`}`
+        ? `${card.name}（${card.windowLabel}）：剩余 ${remaining}%（已用 ${used}%）${cdLine}\n读取时间：${new Date(q.time).toLocaleTimeString()}${srcText}\n${stale || error ? '当前显示缓存值，尚未同步到最新额度。\n' : ''}${error || `每${Math.round(refreshPeriod() / 1000)}秒同步，点击在新标签页查看官方用量页`}`
         : error || (timeout ? '用量未同步，点击在新标签页查看官方用量页' : '正在直接读取官方用量');
     }
     if (refreshBtn) {
