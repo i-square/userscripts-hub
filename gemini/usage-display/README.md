@@ -4,7 +4,9 @@
 
 **安装（油猴脚本）：** [直接安装（GitHub Raw）](https://raw.githubusercontent.com/i-square/userscripts-hub/main/gemini/usage-display/gemini-usage-display.user.js)
 
-> 本脚本基于开源的 Gemini.js（`https://share.ms.tn/raw/Gemini.js`，MIT License）二次修改。自 `v0.2.0` 起移除了模型与思考等级记忆功能，仅保留实时用量显示（脚本 `@name` 保留原名以确保老用户直接覆盖升级）。**请勿与原版脚本同时启用**。
+> 本脚本基于开源的 Gemini.js（`https://share.ms.tn/raw/Gemini.js`，MIT License）二次修改。自 `v0.2.0` 起移除了模型与思考等级记忆功能，仅保留实时用量显示；`v0.2.3` 起 `@name` 正式更名为 **`Gemini 实时用量圆环`**（早期名称为 `Gemini 实时用量与模型记忆`）。
+>
+> **从旧名版本升级请注意**：由于 Tampermonkey 按「脚本名 + 命名空间」识别更新，改名后会作为新脚本安装。请在 Tampermonkey 面板中**手动删除旧名的 `Gemini 实时用量与模型记忆`**，避免两个条目并存混淆。
 
 ---
 

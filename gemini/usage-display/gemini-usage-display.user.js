@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Gemini 实时用量与模型记忆
+// @name         Gemini 实时用量圆环
 // @namespace    https://github.com/i-square/userscripts-hub
-// @version      0.2.2
+// @version      0.2.3
 // @author       https://github.com/i-square
 // @description  在 Gemini 输入框右侧悬浮显示 5h/7d 实时用量圆环，支持多通道自动降级取数、手动刷新与刷新间隔配置
 // @license      MIT
